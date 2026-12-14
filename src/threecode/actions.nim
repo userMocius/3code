@@ -18,7 +18,7 @@
 
 import std/[json, os, strformat, strutils, tables, times, uri]
 import types, util, shell, web, config, streamexec, sandbox, plugins,
-  images, screen, snap
+  images, screen, snap, remote
 import nimdiff
 when browserFetchBuild:
   import browse
@@ -426,6 +426,10 @@ proc runAction*(act: Action, cache: ReadCache = nil, vision = false,
     # passes a live callback. There is no duplicated bash branch here.
     return runActionStreaming(act, cache)
   of akRead:
+    if remoteEnabled():
+      let (remoteOut, remoteCode) = callRemote("read", %*{"path": act.path,
+        "offset": act.offset, "limit": act.limit}, 60)
+      return (remoteOut, remoteCode, "")
     let (rdOk, rdReason) = sandbox.checkRawPath(act.path, needsWrite = false)
     if not rdOk:
       return (&"error: {rdReason}", 1, "")
@@ -506,6 +510,11 @@ proc runAction*(act: Action, cache: ReadCache = nil, vision = false,
       body.add &"\n... [{skipped} line(s) skipped: over {LineSkipBytes} bytes each] ..."
     return (body, 0, "")
   of akWrite:
+    if remoteEnabled():
+      let (remoteOut, remoteCode) = callRemote("write", %*{"path": act.path, "content": act.body}, 60)
+      if remoteCode == 0 and cache != nil:
+        cache.state.del(resolvePath(act.path))
+      return (remoteOut, remoteCode, "")
     let (wrOk, wrReason) = sandbox.checkRawPath(act.path, needsWrite = true)
     if not wrOk:
       return (&"error: {wrReason}", 1, "")
@@ -528,6 +537,13 @@ proc runAction*(act: Action, cache: ReadCache = nil, vision = false,
     except CatchableError as e:
       return (&"error: write {path}: {e.msg}", 1, "")
   of akPatch:
+    if remoteEnabled():
+      var edits = newJArray()
+      for (search, replace) in act.edits: edits.add %*{"search": search, "replace": replace}
+      let (remoteOut, remoteCode) = callRemote("patch", %*{"path": act.path, "edits": edits}, 60)
+      if remoteCode == 0 and cache != nil:
+        cache.state.del(resolvePath(act.path))
+      return (remoteOut, remoteCode, "")
     if act.edits.len == 0:
       return ("patch has no edits", 1, "")
     if act.path.len == 0:
@@ -582,7 +598,30 @@ proc runAction*(act: Action, cache: ReadCache = nil, vision = false,
     except ValueError as e:
       return (&"error: apply_patch: {e.msg}", 1, "")
     if ops.len == 0:
-      return ("error: apply_patch: no operations parsed (need *** Begin Patch ... *** End Patch with at least one *** Add/Update/Delete File: line)", 1, "")
+      return ("error: apply_patch: no operations parsed", 1, "")
+    if remoteEnabled():
+      var remoteOps = newJArray()
+      for op in ops:
+        var item = %*{"kind": (case op.kind
+          of vkAdd: "add"
+          of vkUpdate: "update"
+          of vkDelete: "delete"), "path": op.path, "body": op.body}
+        if op.edits.len > 0:
+          item["edits"] = newJArray()
+          for (search, replace) in op.edits: item["edits"].add %*{"search": search, "replace": replace}
+        remoteOps.add item
+      let (remoteOut, remoteCode) = callRemote("apply_patch", %*{"ops": remoteOps}, 120)
+      if remoteCode != 0:
+        return (remoteOut, remoteCode, "")
+      if cache != nil: cache.state.clear()
+      try:
+        let response = parseJson(remoteOut)
+        var patchDiff = ""
+        for change in response{"changes"}.items:
+          patchDiff.add change{"diff"}.getStr
+        return (patchDiff, 0, patchDiff)
+      except CatchableError as e:
+        return (&"error: remote apply_patch response: {e.msg}", 1, "")
     var msgs: seq[string]
     var diffs = ""
     var anyFail = false
@@ -801,6 +840,13 @@ proc runActionStreaming*(act: Action, cache: ReadCache = nil,
   ## note, so the turn loop can show it as a harness item instead of
   ## burying it in the output; nil keeps it inline in `output`.
   if timeoutNote != nil: timeoutNote[] = ""
+  if act.kind == akBash and remoteEnabled():
+    let (remoteOut, remoteCode) = callRemote("shell", %*{"command": act.body,
+      "timeoutSeconds": (if act.timeoutSecs > 0: act.timeoutSecs else: 60)},
+      (if act.timeoutSecs > 0: act.timeoutSecs else: 60))
+    if onLine != nil and remoteOut.len > 0:
+      for line in remoteOut.splitLines: onLine(line)
+    return (remoteOut, remoteCode, "")
   if act.kind != akBash:
     return runAction(act, cache, vision, visionDir)
   let cmd = act.body.strip

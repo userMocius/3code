@@ -5,6 +5,7 @@
 3code.exe
 0.5/
 bin/
+remote/**/obj/
 .cache/
 timing/
 build/

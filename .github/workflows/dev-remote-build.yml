@@ -1,0 +1,79 @@
+name: Dev three-part build
+
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+
+concurrency:
+  group: dev-three-part-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Nim
+        uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: 2.4.0
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Nim dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.nimble
+          key: dev-nimble-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('nimble.lock') }}
+
+      - name: Install Nim dependencies
+        run: nimble install -y --depsOnly
+
+      - name: Build 3code
+        run: nimble build -y -d:release
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build RemoteAgent
+        run: dotnet build remote/ThreeCode.RemoteAgent/ThreeCode.RemoteAgent.csproj -c Release --nologo
+
+      - name: Build RemoteAgent tests
+        run: dotnet build remote/ThreeCode.RemoteAgent.Tests/ThreeCode.RemoteAgent.Tests.csproj -c Release --nologo
+
+      - name: Build Remote Client
+        run: dotnet build remote/ThreeCode.Client/ThreeCode.Client.csproj -c Release --nologo
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p artifacts/3code artifacts/remote-agent artifacts/remote-client
+          cp 3code artifacts/3code/
+          cp -a remote/ThreeCode.RemoteAgent/bin/Release/net10.0/. artifacts/remote-agent/
+          cp -a remote/ThreeCode.Client/bin/Release/net10.0/. artifacts/remote-client/
+
+      - name: Upload 3code
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3code-dev-linux-amd64
+          path: artifacts/3code/
+          if-no-files-found: error
+
+      - name: Upload RemoteAgent
+        uses: actions/upload-artifact@v4
+        with:
+          name: threecode-remote-agent-dev
+          path: artifacts/remote-agent/
+          if-no-files-found: error
+
+      - name: Upload Remote Client
+        uses: actions/upload-artifact@v4
+        with:
+          name: threecode-remote-client-dev
+          path: artifacts/remote-client/
+          if-no-files-found: error
